@@ -15,15 +15,19 @@ type dashboardVM struct {
 	TerminalLabel    string
 	SnapshotLabel    string
 	AutoRefreshLabel string
+	RefreshLabel     string
+	HeaderTitle      string
+	HeaderContext    string
 	Metrics          []metricVM
-	PolicyText       string
 	FocusPath        string
 	FilterLabel      string
 	RangeTitle       string
 	Rows             []serviceRowVM
+	Excluded         excludedSummaryVM
 	Inspect          inspectVM
 	Events           []eventVM
 	Keys             []keyHintVM
+	Action           actionHintVM
 	StatusText       string
 	Mode             screenMode
 	Message          string
@@ -34,6 +38,13 @@ type dashboardVM struct {
 type metricVM struct {
 	Label string
 	Value string
+}
+
+type excludedSummaryVM struct {
+	Count   int
+	Visible bool
+	Label   string
+	Hint    string
 }
 
 type serviceRowVM struct {
@@ -49,6 +60,7 @@ type serviceRowVM struct {
 	PIDPG          string
 	Project        string
 	Service        string
+	ServiceLabel   string
 	Runtime        string
 	ScrollMarker   string
 	StopEligible   bool
@@ -88,6 +100,11 @@ type keyHintVM struct {
 	Label string
 }
 
+type actionHintVM struct {
+	Target string
+	Hints  []keyHintVM
+}
+
 func buildDashboardVM(app fullscreenApp, services []model.ServiceRecord, size terminalDimensions) dashboardVM {
 	if size.width < 80 {
 		size.width = 80
@@ -96,9 +113,13 @@ func buildDashboardVM(app fullscreenApp, services []model.ServiceRecord, size te
 		size.height = 18
 	}
 
-	stats := summarizeDashboard(services, app.state)
+	buckets := buildDisplayBuckets(services, app.state)
+	displayServices := buckets.Rows
+	refresh := displayRefreshState(app)
+	stats := summarizeDashboard(displayServices, app.state)
+	stats.Excluded = len(buckets.Excluded)
 	focusPath := "none"
-	if svc, ok := focusedService(services, app.state.cursor); ok {
+	if svc, ok := focusedService(displayServices, app.state.cursor); ok {
 		focusPath = servicePath(svc)
 	}
 	filterLabel := "all"
@@ -107,37 +128,64 @@ func buildDashboardVM(app fullscreenApp, services []model.ServiceRecord, size te
 	}
 
 	visibleRows := dashboardVisibleRows(size)
-	top, end := listWindow(len(services), app.state.top, visibleRows)
+	top, end := listWindow(len(displayServices), app.state.top, visibleRows)
 	vm := dashboardVM{
 		RootLabel:        rootLabel(app),
 		TerminalLabel:    terminalLabel(size),
 		SnapshotLabel:    app.snap.ScannedAt.Format("15:04:05"),
-		AutoRefreshLabel: "paused",
+		AutoRefreshLabel: string(refresh.Mode),
+		RefreshLabel:     refreshHeaderLabel(refresh),
+		HeaderTitle:      "devsvc 本机开发服务台",
+		HeaderContext:    buildHeaderContext(app, size),
 		Metrics: []metricVM{
-			{Label: "服务组", Value: fmt.Sprintf("%02d", stats.Services)},
+			{Label: "服务", Value: fmt.Sprintf("%02d", stats.Services)},
 			{Label: "已选择", Value: fmt.Sprintf("%02d", stats.Selected)},
 			{Label: "可停止", Value: fmt.Sprintf("%02d", stats.Stoppable)},
 			{Label: "需确认", Value: fmt.Sprintf("%02d", stats.Review+stats.Unknown)},
-			{Label: "受保护", Value: fmt.Sprintf("%02d", stats.Protected)},
+			{Label: "排除", Value: fmt.Sprintf("%02d", stats.Excluded)},
 			{Label: "端口", Value: fmt.Sprintf("%02d", stats.Ports)},
 		},
-		PolicyText:  "默认可批量停止 -> review 先看 stop plan -> blocked 禁止 destructive action",
 		FocusPath:   focusPath,
 		FilterLabel: filterLabel,
-		RangeTitle:  listTitle(len(services), top, end),
-		Inspect:     buildInspectVM(app.snap, services, app.state),
-		Events:      buildEventVMs(app, services),
+		RangeTitle:  listTitle(len(displayServices), top, end),
+		Excluded:    buildExcludedSummary(buckets, app.state),
+		Inspect:     buildInspectVM(app.snap, displayServices, app.state),
+		Events:      buildEventVMs(app, displayServices, len(buckets.Excluded)),
 		Keys:        defaultKeyHints(),
-		StatusText:  buildStatusText(app, services),
+		Action:      buildActionHint(app, displayServices, len(buckets.Excluded)),
+		StatusText:  buildStatusText(app, displayServices, len(buckets.Excluded)),
 		Mode:        app.mode,
 		Message:     app.state.message,
 		Wide:        size.width >= wideLayoutWidth,
 		Size:        size,
 	}
 	for i := top; i < end; i++ {
-		vm.Rows = append(vm.Rows, buildServiceRowVM(services[i], app.state, i, i-top, visibleRows, len(services), top))
+		vm.Rows = append(vm.Rows, buildServiceRowVM(displayServices[i], app.state, i, i-top, visibleRows, len(displayServices), top))
 	}
 	return vm
+}
+
+func buildHeaderContext(app fullscreenApp, size terminalDimensions) string {
+	refresh := displayRefreshState(app)
+	return fmt.Sprintf("root %s · scan %s · %s · %s", rootLabel(app), app.snap.ScannedAt.Format("15:04:05"), refreshHeaderLabel(refresh), terminalLabel(size))
+}
+
+func buildExcludedSummary(buckets displayBuckets, state viewState) excludedSummaryVM {
+	count := len(buckets.Excluded)
+	summary := excludedSummaryVM{Count: count}
+	if count == 0 {
+		summary.Label = "no hidden protected listeners"
+		return summary
+	}
+	summary.Visible = state.showExcluded || state.filter != ""
+	if summary.Visible {
+		summary.Label = fmt.Sprintf("%d protected listener(s) visible for review", count)
+		summary.Hint = "b hide protected review"
+	} else {
+		summary.Label = fmt.Sprintf("%d hidden protected listener(s)", count)
+		summary.Hint = "b review protected"
+	}
+	return summary
 }
 
 func dashboardVisibleRows(size terminalDimensions) int {
@@ -185,11 +233,48 @@ func buildServiceRowVM(svc model.ServiceRecord, state viewState, absoluteIndex, 
 		PIDPG:          pidpg,
 		Project:        project,
 		Service:        svc.Identity,
+		ServiceLabel:   conciseServiceLabel(svc),
 		Runtime:        empty(svc.Runtime),
 		ScrollMarker:   scrollMarker(row, visibleRows, total, top),
 		StopEligible:   svc.StopEligible,
 		Classification: svc.Classification,
 	}
+}
+
+func conciseServiceLabel(svc model.ServiceRecord) string {
+	parts := splitIdentityParts(svc.Identity)
+	if len(parts) == 0 {
+		return svc.Identity
+	}
+	if svc.PrimaryPort != 0 && len(parts) > 1 && parts[len(parts)-1] == fmt.Sprint(svc.PrimaryPort) {
+		parts = parts[:len(parts)-1]
+	}
+	withoutPort := append([]string(nil), parts...)
+	if svc.Project != nil && len(parts) > 1 && parts[0] == svc.Project.Name {
+		parts = parts[1:]
+	}
+	if svc.Runtime != "" && len(parts) > 1 && parts[len(parts)-1] == svc.Runtime {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) == 0 {
+		return svc.Identity
+	}
+	if len(parts) == 1 && svc.Runtime != "" && parts[0] == svc.Runtime && len(withoutPort) > 1 {
+		return strings.Join(withoutPort, " / ")
+	}
+	return strings.Join(parts, " / ")
+}
+
+func splitIdentityParts(identity string) []string {
+	raw := strings.Split(identity, " / ")
+	parts := make([]string, 0, len(raw))
+	for _, part := range raw {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return parts
 }
 
 func buildInspectVM(snap model.InventorySnapshot, services []model.ServiceRecord, state viewState) inspectVM {
@@ -224,19 +309,52 @@ func buildInspectVM(snap model.InventorySnapshot, services []model.ServiceRecord
 	return vm
 }
 
-func buildEventVMs(app fullscreenApp, services []model.ServiceRecord) []eventVM {
+func buildEventVMs(app fullscreenApp, services []model.ServiceRecord, excluded int) []eventVM {
 	stats := summarizeDashboard(services, app.state)
 	t := app.snap.ScannedAt.Format("15:04:05")
 	events := []eventVM{
 		{Time: t, Kind: "scan", Message: fmt.Sprintf("%d service group(s) from %d listening port(s)", stats.Services, stats.Ports)},
 		{Time: t, Kind: "stop", Message: fmt.Sprintf("%d stoppable service group(s)", stats.Stoppable)},
 		{Time: t, Kind: "review", Message: fmt.Sprintf("%d service group(s) need plan preview", stats.Review+stats.Unknown)},
-		{Time: t, Kind: "block", Message: fmt.Sprintf("%d protected/self service group(s)", stats.Protected)},
+		{Time: t, Kind: "hidden", Message: fmt.Sprintf("%d protected listener(s) outside default services", excluded)},
 	}
 	if app.state.message != "" {
 		events = append(events, eventVM{Time: t, Kind: "status", Message: app.state.message})
 	}
 	return events
+}
+
+func buildActionHint(app fullscreenApp, services []model.ServiceRecord, excluded int) actionHintVM {
+	hints := []keyHintVM{
+		{Key: "r", Label: "刷新"},
+		{Key: "x", Label: "选择"},
+		{Key: "v", Label: "选可见"},
+		{Key: "p", Label: "预览"},
+		{Key: "s", Label: "停止"},
+		{Key: "d", Label: "证据"},
+		{Key: "/", Label: "过滤"},
+	}
+	if excluded > 0 {
+		if app.state.showExcluded || app.state.filter != "" {
+			hints = append(hints, keyHintVM{Key: "b", Label: "隐藏保护项"})
+		} else {
+			hints = append(hints, keyHintVM{Key: "b", Label: "查看保护项"})
+		}
+	}
+	if len(app.state.selected) > 0 {
+		return actionHintVM{
+			Target: fmt.Sprintf("TARGET selection: %d service(s)", len(app.state.selected)),
+			Hints:  hints,
+		}
+	}
+	if svc, ok := focusedService(services, app.state.cursor); ok {
+		target := "TARGET focus: " + svc.Identity
+		if !svc.StopEligible {
+			target += " (not stoppable)"
+		}
+		return actionHintVM{Target: target, Hints: hints}
+	}
+	return actionHintVM{Target: "TARGET none", Hints: []keyHintVM{{Key: "r", Label: "刷新"}, {Key: "/", Label: "过滤"}}}
 }
 
 func defaultKeyHints() []keyHintVM {
@@ -253,19 +371,31 @@ func defaultKeyHints() []keyHintVM {
 	}
 }
 
-func buildStatusText(app fullscreenApp, services []model.ServiceRecord) string {
+func buildStatusText(app fullscreenApp, services []model.ServiceRecord, excluded int) string {
 	if app.mode != modeList {
 		return footerLine(app)
 	}
-	focus := "none"
-	if svc, ok := focusedService(services, app.state.cursor); ok {
-		focus = svc.Identity
+	refresh := displayRefreshState(app)
+	refreshText := refreshStatusText(refresh)
+	status := fmt.Sprintf("last scan: %d primary/review service(s), %d hidden protected listener(s)", len(services), excluded)
+	if app.state.filter != "" {
+		status += " · filter " + app.state.filter
 	}
-	status := fmt.Sprintf("devsvc> focus %s; %d selected; p preview stop plan; / filter", focus, len(app.state.selected))
 	if app.state.message != "" {
-		status += "; " + app.state.message
+		if refresh.Status == refreshStatusStale {
+			return app.state.message + " · " + refreshText
+		}
+		return app.state.message
 	}
-	return status
+	switch refresh.Status {
+	case refreshStatusStale, refreshStatusRefreshing, refreshStatusError:
+		return refreshText
+	default:
+		if refresh.Message != "" {
+			return refreshText
+		}
+		return status + " · " + refreshText
+	}
 }
 
 func terminalLabel(size terminalDimensions) string {

@@ -9,6 +9,7 @@ import (
 )
 
 func renderStyledFullScreen(app fullscreenApp, services []model.ServiceRecord, size terminalDimensions) string {
+	displayServices := displayServicesForState(services, app.state)
 	vm := buildDashboardVM(app, services, size)
 	theme := defaultTheme()
 	var body string
@@ -16,7 +17,7 @@ func renderStyledFullScreen(app fullscreenApp, services []model.ServiceRecord, s
 	case modeHelp:
 		body = renderOverlay(vm, theme, "HELP", strings.Join(helpLines(), "\n"))
 	case modeDetail:
-		body = renderOverlay(vm, theme, "DETAIL", strings.Join(fullDetailLines(services, app.state.cursor), "\n"))
+		body = renderOverlay(vm, theme, "DETAIL", strings.Join(fullDetailLines(displayServices, app.state.cursor), "\n"))
 	case modePlan, modeConfirm:
 		body = renderOverlay(vm, theme, strings.ToUpper(string(app.mode)), strings.Join(planModeLines(app), "\n"))
 	default:
@@ -31,53 +32,53 @@ func renderStyledFullScreen(app fullscreenApp, services []model.ServiceRecord, s
 
 func renderWideDashboard(vm dashboardVM, theme tuiTheme) string {
 	width := vm.Size.width
-	top := renderTopBar(vm, theme, width)
-	metrics := renderMetrics(vm, theme, width, 3)
-	policy := renderPolicyBar(vm, theme, width, 3)
-	bottomHeight := 6
+	top := renderHeaderBar(vm, theme, width)
+	metrics := renderMetrics(vm, theme, width, 4)
+	actionHeight := 3
 	statusHeight := 1
-	mainHeight := vm.Size.height - lipgloss.Height(top) - lipgloss.Height(metrics) - lipgloss.Height(policy) - bottomHeight - statusHeight
+	mainHeight := vm.Size.height - lipgloss.Height(top) - lipgloss.Height(metrics) - actionHeight - statusHeight
 	if mainHeight < 8 {
 		mainHeight = 8
 	}
 
-	leftWidth := width * 58 / 100
-	if leftWidth < 62 {
-		leftWidth = 62
-	}
-	if leftWidth > 86 {
-		leftWidth = 86
-	}
 	gap := 1
+	leftWidth, rightWidth := wideDashboardPaneWidths(width, gap)
+	left := renderServicePanel(vm, theme, leftWidth, mainHeight)
+	right := renderInspectPanel(vm, theme, rightWidth, mainHeight)
+	main := lipgloss.JoinHorizontal(lipgloss.Top, left, strings.Repeat(" ", gap), right)
+
+	action := renderActionStrip(vm, theme, width, actionHeight)
+	status := renderStatusBar(vm, theme, width)
+	return lipgloss.JoinVertical(lipgloss.Left, top, metrics, main, action, status)
+}
+
+func wideDashboardPaneWidths(width, gap int) (int, int) {
+	leftWidth := width * 70 / 100
+	if leftWidth < 78 {
+		leftWidth = 78
+	}
+	if leftWidth > width-30 {
+		leftWidth = width - 30
+	}
 	rightWidth := width - leftWidth - gap
 	if rightWidth < 28 {
 		rightWidth = 28
 		leftWidth = width - rightWidth - gap
 	}
-	left := renderServicePanel(vm, theme, leftWidth, mainHeight)
-	right := renderInspectPanel(vm, theme, rightWidth, mainHeight)
-	main := lipgloss.JoinHorizontal(lipgloss.Top, left, strings.Repeat(" ", gap), right)
-
-	bottomLeftWidth := width * 52 / 100
-	bottomRightWidth := width - bottomLeftWidth - gap
-	events := renderEventsPanel(vm, theme, bottomLeftWidth, bottomHeight)
-	keys := renderKeysPanel(vm, theme, bottomRightWidth, bottomHeight)
-	bottom := lipgloss.JoinHorizontal(lipgloss.Top, events, strings.Repeat(" ", gap), keys)
-
-	status := renderStatusBar(vm, theme, width)
-	return lipgloss.JoinVertical(lipgloss.Left, top, metrics, policy, main, bottom, status)
+	return leftWidth, rightWidth
 }
 
 func renderNarrowDashboard(vm dashboardVM, theme tuiTheme) string {
 	width := vm.Size.width
-	top := renderTopBar(vm, theme, width)
+	top := renderHeaderBar(vm, theme, width)
 	status := renderStatusBar(vm, theme, width)
-	tableHeight := vm.Size.height - lipgloss.Height(top) - lipgloss.Height(status)
+	action := renderActionStrip(vm, theme, width, 3)
+	tableHeight := vm.Size.height - lipgloss.Height(top) - lipgloss.Height(action) - lipgloss.Height(status)
 	if tableHeight < 8 {
 		tableHeight = 8
 	}
 	table := renderServicePanel(vm, theme, width, tableHeight)
-	return lipgloss.JoinVertical(lipgloss.Left, top, table, status)
+	return lipgloss.JoinVertical(lipgloss.Left, top, table, action, status)
 }
 
 func renderOverlay(vm dashboardVM, theme tuiTheme, title, content string) string {
@@ -86,15 +87,15 @@ func renderOverlay(vm dashboardVM, theme tuiTheme, title, content string) string
 	if height < 6 {
 		height = 6
 	}
-	top := renderTopBar(vm, theme, width)
+	top := renderHeaderBar(vm, theme, width)
 	panel := renderPanel(theme, title, cellClampLines(content, width-4, height-3), width, height)
 	status := renderStatusBar(vm, theme, width)
 	return lipgloss.JoinVertical(lipgloss.Left, top, panel, status)
 }
 
-func renderTopBar(vm dashboardVM, theme tuiTheme, width int) string {
-	left := fmt.Sprintf("devsvc --root %s --mode tui", vm.RootLabel)
-	right := vm.TerminalLabel
+func renderHeaderBar(vm dashboardVM, theme tuiTheme, width int) string {
+	left := vm.HeaderTitle
+	right := vm.HeaderContext
 	return theme.Status.Width(width).Render(cellLeftRight(left, right, width))
 }
 
@@ -109,38 +110,27 @@ func renderMetrics(vm dashboardVM, theme tuiTheme, width, height int) string {
 		if i == len(vm.Metrics)-1 {
 			w = width - cellWidth*(len(vm.Metrics)-1)
 		}
-		label := theme.Muted.Render(cellFit(metric.Label, w-2))
-		value := theme.Strong.Render(cellFit(metric.Value, w-2))
-		cells = append(cells, lipgloss.NewStyle().Width(w).Render(label+"\n"+value))
+		label := theme.Muted.Render(cellFit(metric.Label, w-4))
+		value := theme.Strong.Render(cellFit(metric.Value, w-4))
+		cells = append(cells, theme.Panel.Width(w).Height(height).Render(label+"\n"+value))
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, cells...)
 }
 
-func renderPolicyBar(vm dashboardVM, theme tuiTheme, width, height int) string {
-	left := theme.Strong.Render("当前策略") + " " + theme.Muted.Render(cellFit(vm.PolicyText, width/3-8))
-	center := theme.Strong.Render("焦点路径") + " " + theme.Muted.Render(cellFit(vm.FocusPath, width/3-8))
-	right := theme.Strong.Render("输入反馈") + " " + theme.Muted.Render(cellFit("按 p 预览 stop plan，按 / 过滤="+vm.FilterLabel, width/3-8))
-	return renderPanel(theme, "", lipgloss.JoinHorizontal(lipgloss.Top,
-		lipgloss.NewStyle().Width(width/3-2).Render(left),
-		lipgloss.NewStyle().Width(width/3-2).Render(center),
-		lipgloss.NewStyle().Width(width-width/3*2-2).Render(right),
-	), width, height)
-}
-
 func renderServicePanel(vm dashboardVM, theme tuiTheme, width, height int) string {
 	header := theme.Header.Render("SERVICES") + " " + theme.Muted.Render("服务组清单") + theme.Muted.Render("  filter: "+vm.FilterLabel+" · range "+vm.RangeTitle)
-	var lines []string
-	if vm.Wide {
-		lines = append(lines, cellFit("选  信号        SERVICE                    PORTS      PID/PG     RUN      COMMAND", width-4))
-	} else {
-		lines = append(lines, cellFit("选  信号        PORTS     PROJECT          SERVICE", width-4))
+	if vm.Excluded.Count > 0 {
+		header += theme.Muted.Render(" · " + vm.Excluded.Label)
 	}
+	layout := serviceTableLayout(width-4, vm.Wide)
+	var lines []string
+	lines = append(lines, renderServiceHeader(layout))
 	maxRows := height - 4
 	if maxRows < 1 {
 		maxRows = 1
 	}
 	for _, row := range vm.Rows {
-		line := renderServiceRow(row, theme, width-4, vm.Wide)
+		line := renderServiceRow(row, theme, layout)
 		lines = append(lines, line)
 		if len(lines) >= maxRows {
 			break
@@ -152,7 +142,112 @@ func renderServicePanel(vm dashboardVM, theme tuiTheme, width, height int) strin
 	return renderPanel(theme, header, strings.Join(lines, "\n"), width, height)
 }
 
-func renderServiceRow(row serviceRowVM, theme tuiTheme, width int, wide bool) string {
+type serviceTableColumns struct {
+	Width      int
+	Cursor     int
+	Select     int
+	Risk       int
+	Service    int
+	Ports      int
+	Project    int
+	Run        int
+	PIDPG      int
+	Scroll     int
+	Wide       bool
+	Separators int
+}
+
+func serviceTableLayout(width int, wide bool) serviceTableColumns {
+	if width < 30 {
+		width = 30
+	}
+	if !wide {
+		layout := serviceTableColumns{
+			Cursor: 1, Select: 2, Risk: 8, Ports: 8, Project: 14, Scroll: 1, Wide: false, Separators: 6,
+		}
+		fixed := layout.Cursor + layout.Select + layout.Risk + layout.Ports + layout.Project + layout.Scroll + layout.Separators
+		layout.Service = max(10, width-fixed)
+		layout.Width = fixed + layout.Service
+		return layout
+	}
+
+	contentWidth := width
+	if contentWidth > 132 {
+		contentWidth = 132
+	}
+	layout := serviceTableColumns{
+		Cursor: 1, Select: 2, Risk: 8, Ports: 7, Run: 8, PIDPG: 11, Scroll: 1, Wide: true, Separators: 8,
+	}
+	fixed := layout.Cursor + layout.Select + layout.Risk + layout.Ports + layout.Run + layout.PIDPG + layout.Scroll + layout.Separators
+	remaining := contentWidth - fixed
+	if remaining < 36 {
+		remaining = 36
+		contentWidth = fixed + remaining
+		if contentWidth > width {
+			contentWidth = width
+		}
+	}
+	layout.Project = clampInt(remaining/3, 12, 24)
+	layout.Service = remaining - layout.Project
+	if layout.Service > 40 {
+		layout.Service = 40
+	}
+	if layout.Service < 24 {
+		layout.Service = 24
+	}
+	layout.Width = layout.Cursor + layout.Select + layout.Risk + layout.Service + layout.Ports + layout.Project + layout.Run + layout.PIDPG + layout.Scroll + layout.Separators
+	if layout.Width > width {
+		over := layout.Width - width
+		if layout.Project-over >= 10 {
+			layout.Project -= over
+		} else {
+			over -= max(0, layout.Project-10)
+			layout.Project = min(layout.Project, 10)
+			layout.Service = max(12, layout.Service-over)
+		}
+		layout.Width = layout.Cursor + layout.Select + layout.Risk + layout.Service + layout.Ports + layout.Project + layout.Run + layout.PIDPG + layout.Scroll + layout.Separators
+	}
+	return layout
+}
+
+func clampInt(value, low, high int) int {
+	if value < low {
+		return low
+	}
+	if value > high {
+		return high
+	}
+	return value
+}
+
+func renderServiceHeader(layout serviceTableColumns) string {
+	if layout.Wide {
+		return serviceTableLine(layout,
+			"",
+			"选",
+			"信号",
+			"SERVICE",
+			"PORTS",
+			"PROJECT",
+			"RUN",
+			"PID/PG",
+			"",
+		)
+	}
+	return serviceTableLine(layout,
+		"",
+		"选",
+		"信号",
+		"SERVICE",
+		"PORTS",
+		"PROJECT",
+		"",
+		"",
+		"",
+	)
+}
+
+func renderServiceRow(row serviceRowVM, theme tuiTheme, layout serviceTableColumns) string {
 	selected := "□"
 	if row.Selected {
 		selected = "☑"
@@ -163,35 +258,73 @@ func renderServiceRow(row serviceRowVM, theme tuiTheme, width int, wide bool) st
 	}
 	risk := theme.risk(row.Risk).Render(cellFit(row.RiskLabel, 8))
 	var line string
-	if wide {
-		line = fmt.Sprintf("%s %s  %s  %-24s %-9s %-10s %-8s %s",
+	if layout.Wide {
+		line = serviceTableLine(layout,
 			cursor,
 			selected,
 			risk,
-			cellFit(row.Service, 24),
-			cellFit(row.Port, 9),
-			cellFit(row.PIDPG, 10),
-			cellFit(row.Runtime, 8),
-			cellFit(row.Project, 14),
+			row.ServiceLabel,
+			row.Port,
+			row.Project,
+			row.Runtime,
+			row.PIDPG,
+			row.ScrollMarker,
 		)
 	} else {
-		line = fmt.Sprintf("%s %s  %s  %-8s %-14s %s",
+		line = serviceTableLine(layout,
 			cursor,
 			selected,
 			risk,
-			cellFit(row.Port, 8),
-			cellFit(row.Project, 14),
-			cellFit(row.Service, max(10, width-39)),
+			row.ServiceLabel,
+			row.Port,
+			row.Project,
+			"",
+			"",
+			row.ScrollMarker,
 		)
 	}
-	line = cellFit(line, width-2) + " " + row.ScrollMarker
 	if row.Focused {
-		return theme.ActiveRow.Width(width).Render(line)
+		return theme.ActiveRow.Width(layout.Width).Render(line)
 	}
 	if row.Selected {
-		return theme.Selected.Width(width).Render(line)
+		return theme.Selected.Width(layout.Width).Render(line)
 	}
-	return theme.Base.Width(width).Render(line)
+	return theme.Base.Width(layout.Width).Render(line)
+}
+
+func serviceTableLine(layout serviceTableColumns, cursor, selected, risk, service, ports, project, run, pidpg, scroll string) string {
+	if layout.Wide {
+		return strings.Join([]string{
+			cellFit(cursor, layout.Cursor),
+			cellFit(selected, layout.Select),
+			cellFit(risk, layout.Risk),
+			cellFit(service, layout.Service),
+			cellFit(ports, layout.Ports),
+			cellFit(project, layout.Project),
+			cellFit(run, layout.Run),
+			cellFit(pidpg, layout.PIDPG),
+			cellFit(scroll, layout.Scroll),
+		}, " ")
+	}
+	return strings.Join([]string{
+		cellFit(cursor, layout.Cursor),
+		cellFit(selected, layout.Select),
+		cellFit(risk, layout.Risk),
+		cellFit(ports, layout.Ports),
+		cellFit(project, layout.Project),
+		cellFit(service, layout.Service),
+		cellFit(scroll, layout.Scroll),
+	}, " ")
+}
+
+func renderActionStrip(vm dashboardVM, theme tuiTheme, width, height int) string {
+	var parts []string
+	parts = append(parts, theme.Strong.Render(cellFit(vm.Action.Target, max(20, width/2))))
+	for _, hint := range vm.Action.Hints {
+		parts = append(parts, theme.Key.Render(hint.Key)+" "+hint.Label)
+	}
+	body := cellFit(strings.Join(parts, "   "), width-4)
+	return renderPanel(theme, "", body, width, height)
 }
 
 func renderInspectPanel(vm dashboardVM, theme tuiTheme, width, height int) string {
@@ -275,7 +408,7 @@ func renderPanel(theme tuiTheme, title, body string, width, height int) string {
 	}
 	var content []string
 	if title != "" {
-		content = append(content, title)
+		content = append(content, cellFit(title, width-4))
 	}
 	for _, line := range lines {
 		if len(content) >= innerHeight {
@@ -304,12 +437,21 @@ func cellClampLines(value string, width, height int) string {
 }
 
 func cellLeftRight(left, right string, width int) string {
-	left = cellFit(left, width)
-	right = cellFit(right, width)
+	left = cellTrim(left, width)
+	right = cellTrim(right, width)
 	if lipgloss.Width(left)+lipgloss.Width(right)+1 > width {
-		return cellFit(left, width)
+		availableRight := width - lipgloss.Width(left) - 1
+		if availableRight >= 10 {
+			right = cellTrim(right, availableRight)
+		} else {
+			return cellFit(left, width)
+		}
 	}
 	return left + strings.Repeat(" ", width-lipgloss.Width(left)-lipgloss.Width(right)) + right
+}
+
+func cellTrim(value string, width int) string {
+	return strings.TrimRight(cellFit(value, width), " ")
 }
 
 func cellFit(value string, width int) string {

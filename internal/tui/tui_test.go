@@ -148,9 +148,14 @@ func TestStyledFullScreenShowsDashboardRegions(t *testing.T) {
 
 	rendered := renderStyledFullScreen(app, snap.Services, terminalDimensions{width: 128, height: 28})
 	out := stripANSI(rendered)
-	for _, want := range []string{"devsvc --root /work --mode tui", "服务组", "SERVICES", "INSPECT", "SELECTION", "EVENTS", "KEYS", "risk: safe=0 review=1 blocked=0 unknown=0", "☑", "REVIEW", "api / go run / 8080", "devsvc>"} {
+	for _, want := range []string{"devsvc 本机开发服务台", "root /work", "服务", "排除", "SERVICES", "INSPECT", "SELECTION", "TARGET selection: 1 service(s)", "r  刷新", "hidden protected", "risk: safe=0 review=1", "☑", "REVIEW", "api / go run / 8080"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("full-screen output missing %q:\n%s", want, out)
+		}
+	}
+	for _, notWant := range []string{"devsvc --root", "当前策略", "焦点路径", "EVENTS", "KEYS"} {
+		if strings.Contains(out, notWant) {
+			t.Fatalf("full-screen output should not contain %q:\n%s", notWant, out)
 		}
 	}
 	assertCellWidthAtMost(t, rendered, 128)
@@ -170,7 +175,7 @@ func TestStyledFullScreenNarrowUsesCompactColumns(t *testing.T) {
 
 	rendered := renderStyledFullScreen(app, snap.Services, terminalDimensions{width: 80, height: 22})
 	out := stripANSI(rendered)
-	for _, want := range []string{"选  信号", "REVIEW", "api / go run / 8080"} {
+	for _, want := range []string{"选 信号", "REVIEW", "go run"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("narrow output missing %q:\n%s", want, out)
 		}
@@ -179,6 +184,94 @@ func TestStyledFullScreenNarrowUsesCompactColumns(t *testing.T) {
 		t.Fatalf("narrow output should stay compact without inspect region:\n%s", out)
 	}
 	assertCellWidthAtMost(t, rendered, 80)
+}
+
+func TestWideLayoutPrioritizesServicesOverInspect(t *testing.T) {
+	servicesWidth, inspectWidth := wideDashboardPaneWidths(120, 1)
+	if servicesWidth <= inspectWidth {
+		t.Fatalf("expected services pane to dominate inspect pane, got services=%d inspect=%d", servicesWidth, inspectWidth)
+	}
+	if servicesWidth < 78 {
+		t.Fatalf("expected readable services width floor, got %d", servicesWidth)
+	}
+}
+
+func TestServiceTableLayoutCapsVeryWideContent(t *testing.T) {
+	wide := serviceTableLayout(190, true)
+	if wide.Width > 132 {
+		t.Fatalf("expected wide table content cap, got %d", wide.Width)
+	}
+	if wide.Service > 40 {
+		t.Fatalf("expected capped service column, got %d", wide.Service)
+	}
+	if wide.Project < 12 || wide.Ports < 7 || wide.Run < 8 || wide.PIDPG < 10 {
+		t.Fatalf("supporting columns collapsed unexpectedly: %#v", wide)
+	}
+
+	standard := serviceTableLayout(96, true)
+	if standard.Width > 96 {
+		t.Fatalf("standard layout exceeds available width: %#v", standard)
+	}
+	if standard.Service < 24 {
+		t.Fatalf("service column too small for standard wide layout: %#v", standard)
+	}
+
+	narrow := serviceTableLayout(76, false)
+	if narrow.Width > 76 || narrow.Service < 10 {
+		t.Fatalf("bad narrow layout: %#v", narrow)
+	}
+}
+
+func TestConciseServiceLabelTrimsDuplicatedColumns(t *testing.T) {
+	svc := model.ServiceRecord{
+		Identity:    "notifier-channel-hub / ops-console / npm run dev / vite / 4173",
+		PrimaryPort: 4173,
+		Runtime:     "node",
+		Project:     &model.ProjectRef{Name: "notifier-channel-hub", Root: "/work/notifier-channel-hub"},
+	}
+	if got := conciseServiceLabel(svc); got != "ops-console / npm run dev / vite" {
+		t.Fatalf("unexpected concise label %q", got)
+	}
+
+	fallback := model.ServiceRecord{Identity: "desktop helper"}
+	if got := conciseServiceLabel(fallback); got != "desktop helper" {
+		t.Fatalf("expected fallback identity, got %q", got)
+	}
+
+	runtimeOnly := model.ServiceRecord{
+		Identity:    "agentic-techlab-bot / node / 3175",
+		PrimaryPort: 3175,
+		Runtime:     "node",
+		Project:     &model.ProjectRef{Name: "agentic-techlab-bot", Root: "/work/agentic-techlab-bot"},
+	}
+	if got := conciseServiceLabel(runtimeOnly); got != "agentic-techlab-bot / node" {
+		t.Fatalf("expected runtime-only label to keep project context, got %q", got)
+	}
+}
+
+func TestServiceTableRowKeepsSupportingColumnsNearService(t *testing.T) {
+	row := buildServiceRowVM(model.ServiceRecord{
+		ID:             "svc-table",
+		Index:          1,
+		Identity:       "notifier-channel-hub / ops-console / npm run dev / vite / 4173",
+		Classification: model.ClassificationDevelopment,
+		Confidence:     90,
+		StopEligible:   true,
+		PrimaryPort:    4173,
+		Ports:          []model.Port{{Bind: "127.0.0.1", Port: 4173}},
+		Runtime:        "node",
+		Project:        &model.ProjectRef{Name: "notifier-channel-hub", Root: "/work/notifier-channel-hub"},
+		Process:        model.ProcessInfo{PID: 111, PGID: 100, Command: "node"},
+	}, viewState{selected: map[string]bool{}}, 0, 0, 6, 1, 0)
+	layout := serviceTableLayout(190, true)
+	line := stripANSI(renderServiceRow(row, defaultTheme(), layout))
+	if !strings.Contains(line, "4173") || !strings.Contains(line, "notifier-channel-hub") || !strings.Contains(line, "node") || !strings.Contains(line, "111/100") {
+		t.Fatalf("row missing supporting columns:\n%s", line)
+	}
+	serviceEnd := strings.Index(line, "4173")
+	if serviceEnd < 0 || serviceEnd > 59 {
+		t.Fatalf("ports are too far from service label at index %d:\n%s", serviceEnd, line)
+	}
 }
 
 func TestStyledFullScreenShowsVisibleRangeAndScrollReference(t *testing.T) {
@@ -226,7 +319,7 @@ func TestDashboardViewModelSummarizesRuntimeContext(t *testing.T) {
 		snap: snap,
 		state: viewState{
 			filter:   "api",
-			cursor:   1,
+			cursor:   0,
 			selected: map[string]bool{"svc-b": true, "svc-c": true},
 		},
 		mode: modeList,
@@ -235,7 +328,7 @@ func TestDashboardViewModelSummarizesRuntimeContext(t *testing.T) {
 	if vm.RootLabel != "/work" || vm.FilterLabel != "api" || !vm.Wide {
 		t.Fatalf("unexpected view model context: %#v", vm)
 	}
-	if got := metricValue(vm.Metrics, "服务组"); got != "02" {
+	if got := metricValue(vm.Metrics, "服务"); got != "01" {
 		t.Fatalf("expected 2 visible service groups, got %q", got)
 	}
 	if got := metricValue(vm.Metrics, "已选择"); got != "02" {
@@ -244,8 +337,50 @@ func TestDashboardViewModelSummarizesRuntimeContext(t *testing.T) {
 	if vm.Inspect.Scope != "SELECTION" || vm.Inspect.Summary.Hidden != 1 {
 		t.Fatalf("expected selection inspect with hidden count, got %#v", vm.Inspect)
 	}
-	if !vm.Rows[1].Focused || !vm.Rows[1].Selected || vm.Rows[1].Risk != riskReview {
-		t.Fatalf("expected focused selected review row, got %#v", vm.Rows[1])
+	if len(vm.Rows) != 1 || !vm.Rows[0].Focused || !vm.Rows[0].Selected || vm.Rows[0].Risk != riskReview {
+		t.Fatalf("expected focused selected review row, got %#v", vm.Rows)
+	}
+}
+
+func TestDashboardViewModelBucketsExcludedListeners(t *testing.T) {
+	snap := model.InventorySnapshot{
+		ScannedAt: time.Date(2026, 5, 10, 9, 30, 0, 0, time.UTC),
+		Services:  testServices(),
+	}
+	app := fullscreenApp{
+		cfg:   config.Config{Roots: []string{"/work"}},
+		snap:  snap,
+		state: viewState{selected: map[string]bool{}},
+		mode:  modeList,
+	}
+	vm := buildDashboardVM(app, snap.Services, terminalDimensions{width: 128, height: 32})
+	if len(vm.Rows) != 2 || vm.Excluded.Count != 1 || vm.Excluded.Visible {
+		t.Fatalf("expected 2 default rows and 1 hidden excluded listener, got rows=%d excluded=%#v", len(vm.Rows), vm.Excluded)
+	}
+	if got := metricValue(vm.Metrics, "排除"); got != "01" {
+		t.Fatalf("expected excluded metric 01, got %q", got)
+	}
+	if strings.Contains(vm.Action.Target, "desktop helper") {
+		t.Fatalf("excluded listener should not be the default action target: %#v", vm.Action)
+	}
+	if !actionHasHint(vm.Action, "r", "刷新") {
+		t.Fatalf("expected refresh hint in default action strip, got %#v", vm.Action)
+	}
+
+	app.state.showExcluded = true
+	vm = buildDashboardVM(app, snap.Services, terminalDimensions{width: 128, height: 32})
+	if len(vm.Rows) != 3 || !vm.Excluded.Visible {
+		t.Fatalf("expected excluded listener visible in review mode, got rows=%d excluded=%#v", len(vm.Rows), vm.Excluded)
+	}
+}
+
+func TestExplicitFilterRevealsMatchingExcludedListeners(t *testing.T) {
+	services := displayServicesForState(testServices(), viewState{filter: "desktop", selected: map[string]bool{}})
+	if len(services) != 1 || services[0].ID != "svc-c" {
+		t.Fatalf("expected explicit filter to reveal protected desktop helper, got %#v", services)
+	}
+	if services[0].StopEligible {
+		t.Fatal("explicitly revealed excluded listener must remain non-stop-eligible")
 	}
 }
 
@@ -306,14 +441,19 @@ func TestStyledRendererLayoutsAndMixedWidthText(t *testing.T) {
 	app := fullscreenApp{
 		cfg:   config.Config{Roots: []string{"/work"}},
 		snap:  snap,
-		state: viewState{cursor: 3, selected: map[string]bool{"svc-cn": true}},
+		state: viewState{cursor: 2, selected: map[string]bool{"svc-cn": true}},
 		mode:  modeList,
 	}
 
 	wide := renderStyledFullScreen(app, services, terminalDimensions{width: 120, height: 38})
-	for _, want := range []string{"devsvc --root /work --mode tui", "INSPECT", "EVENTS", "KEYS", "项目服务"} {
+	for _, want := range []string{"devsvc 本机开发服务台", "INSPECT", "TARGET selection", "项目服务"} {
 		if !strings.Contains(stripANSI(wide), want) {
 			t.Fatalf("wide styled output missing %q:\n%s", want, stripANSI(wide))
+		}
+	}
+	for _, notWant := range []string{"EVENTS", "KEYS", "当前策略"} {
+		if strings.Contains(stripANSI(wide), notWant) {
+			t.Fatalf("wide styled output should not contain %q:\n%s", notWant, stripANSI(wide))
 		}
 	}
 	assertCellWidthAtMost(t, wide, 120)
@@ -352,6 +492,15 @@ func metricValue(metrics []metricVM, label string) string {
 		}
 	}
 	return ""
+}
+
+func actionHasHint(action actionHintVM, key, label string) bool {
+	for _, hint := range action.Hints {
+		if hint.Key == key && hint.Label == label {
+			return true
+		}
+	}
+	return false
 }
 
 func keyPress(value string) tea.KeyPressMsg {

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"os"
+	"time"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -37,6 +38,7 @@ func runFullScreen(cfg config.Config) error {
 }
 
 func newTUIModel(cfg config.Config, snap model.InventorySnapshot, size terminalDimensions) tuiModel {
+	now := time.Now()
 	input := textinput.New()
 	input.Prompt = "/"
 	input.Placeholder = "filter services"
@@ -47,16 +49,40 @@ func newTUIModel(cfg config.Config, snap model.InventorySnapshot, size terminalD
 		state:       viewState{selected: map[string]bool{}},
 		mode:        modeList,
 		lastRefresh: snap.ScannedAt,
+		refresh:     newRefreshState(snap, refreshModeForConfig(cfg), now),
 	}
 	return tuiModel{app: app, size: size, filterInput: input}
 }
 
 func (model tuiModel) Init() tea.Cmd {
-	return tea.RequestWindowSize
+	return tea.Batch(tea.RequestWindowSize, ageTickCmd(), probeTickCmd())
 }
 
 func (model tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case ageTickMsg:
+		t := time.Time(msg)
+		model.app.ensureRefreshState(t)
+		model.app.refresh.Now = t
+		return model, ageTickCmd()
+	case probeTickMsg:
+		t := time.Time(msg)
+		model.app.ensureRefreshState(t)
+		model.app.refresh.Now = t
+		if model.app.refresh.ProbeInFlight || model.app.refresh.RefreshInFlight {
+			return model, probeTickCmd()
+		}
+		model.app.refresh.ProbeInFlight = true
+		if model.app.refresh.Status != refreshStatusStale {
+			model.app.refresh.Status = refreshStatusProbing
+		}
+		return model, probeCmd(model.app.snap.ID, model.app.snap.ScannedAt)
+	case probeResultMsg:
+		next, cmd := model.handleProbeResult(msg)
+		return next, cmd
+	case refreshResultMsg:
+		next, cmd := model.handleRefreshResult(msg)
+		return next, cmd
 	case tea.WindowSizeMsg:
 		model.size = terminalDimensions{width: msg.Width, height: msg.Height}
 		model.filterInput.SetWidth(max(12, msg.Width/2))
@@ -66,7 +92,7 @@ func (model tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if model.app.mode == modeFilter {
 			return model.handleFilterUpdate(msg)
 		}
-		services := filterServices(model.app.snap.Services, model.app.state.filter)
+		services := displayServicesForState(model.app.snap.Services, model.app.state)
 		key := keyEventFromTea(msg)
 		quit, err := model.app.handleKey(key, services)
 		if err != nil {
@@ -87,10 +113,71 @@ func (model tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 }
 
+func (model tuiModel) handleProbeResult(msg probeResultMsg) (tea.Model, tea.Cmd) {
+	model.app.ensureRefreshState(msg.ProbedAt)
+	model.app.refresh.ProbeInFlight = false
+	model.app.refresh.LastProbeAt = msg.ProbedAt
+	model.app.refresh.Now = msg.ProbedAt
+	if !model.app.baselineMatches(msg.BaselineSnapshotID, msg.BaselineScannedAt) {
+		return model, probeTickCmd()
+	}
+	if msg.Err != nil {
+		model.app.refresh.Status = refreshStatusError
+		model.app.refresh.Message = "probe failed: " + msg.Err.Error()
+		return model, probeTickCmd()
+	}
+	visible := displayServicesForState(model.app.snap.Services, model.app.state)
+	diff := diffServicesWithProbe(model.app.snap, msg.Records, visible, model.app.state)
+	model.app.refresh.Diff = diff
+	model.app.refresh.AutoPausedReason = ""
+	model.app.refresh.Message = ""
+	if !diff.hasChanges() {
+		model.app.refresh.Status = refreshStatusFresh
+		model.app.refresh.Diff = refreshDiff{}
+		return model, probeTickCmd()
+	}
+	model.app.refresh.Status = refreshStatusStale
+	if model.app.refresh.Mode != refreshModeAuto {
+		return model, probeTickCmd()
+	}
+	if ok, reason := model.app.canAutoRefresh(visible); !ok {
+		model.app.refresh.AutoPausedReason = reason
+		return model, probeTickCmd()
+	}
+	model.app.refresh.Status = refreshStatusRefreshing
+	model.app.refresh.RefreshInFlight = true
+	return model, refreshSnapshotCmd(model.app.cfg, model.app.snap.ID, model.app.snap.ScannedAt)
+}
+
+func (model tuiModel) handleRefreshResult(msg refreshResultMsg) (tea.Model, tea.Cmd) {
+	model.app.ensureRefreshState(msg.RefreshedAt)
+	model.app.refresh.RefreshInFlight = false
+	model.app.refresh.Now = msg.RefreshedAt
+	if !model.app.baselineMatches(msg.BaselineSnapshotID, msg.BaselineScannedAt) {
+		return model, probeTickCmd()
+	}
+	if msg.Err != nil {
+		model.app.refresh.Status = refreshStatusError
+		model.app.refresh.Message = "refresh failed: " + msg.Err.Error()
+		model.app.state.message = model.app.refresh.Message
+		return model, probeTickCmd()
+	}
+	visible := displayServicesForState(model.app.snap.Services, model.app.state)
+	diff := diffSnapshots(model.app.snap, msg.Snapshot, visible, model.app.state)
+	model.app.snap = msg.Snapshot
+	model.app.state.selected = pruneSelection(model.app.state.selected, model.app.snap)
+	model.app.lastRefresh = msg.RefreshedAt
+	message := formatRefreshResult(diff)
+	model.app.resetRefreshBaseline(msg.RefreshedAt, message)
+	model.app.state.message = message
+	model.ensureVisible()
+	return model, probeTickCmd()
+}
+
 func (model tuiModel) View() tea.View {
-	services := filterServices(model.app.snap.Services, model.app.state.filter)
+	services := displayServicesForState(model.app.snap.Services, model.app.state)
 	model.app.state.clamp(len(services))
-	view := tea.NewView(renderStyledFullScreen(model.app, services, model.size))
+	view := tea.NewView(renderStyledFullScreen(model.app, model.app.snap.Services, model.size))
 	view.AltScreen = true
 	return view
 }
@@ -127,7 +214,7 @@ func (model tuiModel) handleFilterUpdate(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 }
 
 func (model *tuiModel) ensureVisible() {
-	services := filterServices(model.app.snap.Services, model.app.state.filter)
+	services := displayServicesForState(model.app.snap.Services, model.app.state)
 	model.app.state.ensureVisible(len(services), listViewportHeight(model.size))
 }
 

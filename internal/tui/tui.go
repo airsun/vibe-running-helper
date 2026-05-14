@@ -19,11 +19,12 @@ import (
 )
 
 type viewState struct {
-	filter   string
-	cursor   int
-	top      int
-	selected map[string]bool
-	message  string
+	filter       string
+	cursor       int
+	top          int
+	selected     map[string]bool
+	message      string
+	showExcluded bool
 }
 
 type keyEvent struct {
@@ -74,6 +75,7 @@ type dashboardStats struct {
 	Protected int
 	Unknown   int
 	Ports     int
+	Excluded  int
 }
 
 type fullscreenApp struct {
@@ -86,6 +88,7 @@ type fullscreenApp struct {
 	confirmToken string
 	confirmInput string
 	lastRefresh  time.Time
+	refresh      refreshState
 }
 
 func Run(cfg config.Config) error {
@@ -106,7 +109,7 @@ func runLineMode(cfg config.Config) error {
 		return err
 	}
 	for {
-		services := filterServices(snap.Services, state.filter)
+		services := displayServicesForState(snap.Services, state)
 		state.clamp(len(services))
 		clear()
 		render(os.Stdout, cfg, snap, services, state)
@@ -142,6 +145,15 @@ func runLineMode(cfg config.Config) error {
 			state.filter = ""
 			state.cursor = 0
 			state.top = 0
+		case line == "b":
+			state.showExcluded = !state.showExcluded
+			state.cursor = 0
+			state.top = 0
+			if state.showExcluded {
+				state.message = "showing excluded protected listeners"
+			} else {
+				state.message = "hidden protected listeners collapsed"
+			}
 		case line == "c":
 			state.selected = map[string]bool{}
 			state.message = "selection cleared"
@@ -247,17 +259,23 @@ func (app *fullscreenApp) handleListKey(key keyEvent, services []model.ServiceRe
 		return true, nil
 	case "up", "k":
 		app.state.move(-1, len(services))
+		app.refresh.LastFocusMoveAt = time.Now()
 	case "down", "j", "n":
 		app.state.move(1, len(services))
+		app.refresh.LastFocusMoveAt = time.Now()
 	case "pageup":
 		app.state.move(-10, len(services))
+		app.refresh.LastFocusMoveAt = time.Now()
 	case "pagedown":
 		app.state.move(10, len(services))
+		app.refresh.LastFocusMoveAt = time.Now()
 	case "g":
 		app.state.cursor = 0
 		app.state.top = 0
+		app.refresh.LastFocusMoveAt = time.Now()
 	case "G":
 		app.state.cursor = len(services) - 1
+		app.refresh.LastFocusMoveAt = time.Now()
 	case "/":
 		app.mode = modeFilter
 		app.filterDraft = app.state.filter
@@ -265,6 +283,15 @@ func (app *fullscreenApp) handleListKey(key keyEvent, services []model.ServiceRe
 		app.state.filter = ""
 		app.state.cursor = 0
 		app.state.top = 0
+	case "b":
+		app.state.showExcluded = !app.state.showExcluded
+		app.state.cursor = 0
+		app.state.top = 0
+		if app.state.showExcluded {
+			app.state.message = "showing excluded protected listeners"
+		} else {
+			app.state.message = "hidden protected listeners collapsed"
+		}
 	case "c":
 		app.state.selected = map[string]bool{}
 		app.state.message = "selection cleared"
@@ -313,7 +340,7 @@ func (app *fullscreenApp) handleListKey(key keyEvent, services []model.ServiceRe
 	case "?":
 		app.mode = modeHelp
 	case "r":
-		return false, app.refresh()
+		return false, app.refreshSnapshot()
 	}
 	return false, nil
 }
@@ -374,7 +401,7 @@ func (app *fullscreenApp) handleConfirmKey(key keyEvent) (bool, error) {
 		app.state.selected = map[string]bool{}
 		app.confirmInput = ""
 		app.mode = modeList
-		return false, app.refresh()
+		return false, app.refreshSnapshot()
 	default:
 		if key.ch >= 32 && key.ch != 127 {
 			app.confirmInput += string(key.ch)
@@ -423,15 +450,24 @@ func (app *fullscreenApp) openConfirm(services []model.ServiceRecord, force bool
 	app.mode = modeConfirm
 }
 
-func (app *fullscreenApp) refresh() error {
+func (app *fullscreenApp) refreshSnapshot() error {
+	app.ensureRefreshState(time.Now())
+	before := app.snap
+	visible := displayServicesForState(before.Services, app.state)
+	app.refresh.Status = refreshStatusRefreshing
 	snap, err := inventory.Snapshot(app.cfg)
 	if err != nil {
+		app.refresh.Status = refreshStatusError
+		app.refresh.Message = "refresh failed: " + err.Error()
+		app.state.message = app.refresh.Message
 		return err
 	}
+	diff := diffSnapshots(before, snap, visible, app.state)
 	app.snap = snap
 	app.state.selected = pruneSelection(app.state.selected, snap)
 	app.lastRefresh = time.Now()
-	app.state.message = fmt.Sprintf("refreshed %d service(s)", len(snap.Services))
+	app.resetRefreshBaseline(app.lastRefresh, formatRefreshResult(diff))
+	app.state.message = app.refresh.Message
 	return nil
 }
 
@@ -463,6 +499,44 @@ func summarizeDashboard(services []model.ServiceRecord, state viewState) dashboa
 		}
 	}
 	return stats
+}
+
+type displayBuckets struct {
+	Rows     []model.ServiceRecord
+	Excluded []model.ServiceRecord
+}
+
+func displayServicesForState(services []model.ServiceRecord, state viewState) []model.ServiceRecord {
+	return buildDisplayBuckets(services, state).Rows
+}
+
+func buildDisplayBuckets(services []model.ServiceRecord, state viewState) displayBuckets {
+	filtered := filterServices(services, state.filter)
+	includeExcluded := state.showExcluded || state.filter != ""
+	buckets := displayBuckets{}
+	for _, svc := range filtered {
+		if isExcludedListener(svc) {
+			buckets.Excluded = append(buckets.Excluded, svc)
+			if !includeExcluded {
+				continue
+			}
+		}
+		buckets.Rows = append(buckets.Rows, svc)
+	}
+	return buckets
+}
+
+func isExcludedListener(svc model.ServiceRecord) bool {
+	if svc.StopEligible {
+		return false
+	}
+	if svc.Project != nil {
+		return false
+	}
+	if svc.Runtime != "" || svc.Framework != "" {
+		return false
+	}
+	return true
 }
 
 func rootLabel(app fullscreenApp) string {
@@ -544,8 +618,11 @@ func helpLines() []string {
 		"  page up/down         move faster",
 		"  g / G                first / last service",
 		"  /                    live filter",
+		"  b                    review hidden protected listeners",
 		"  C                    clear filter",
-		"  r                    refresh inventory",
+		"  r                    refresh inventory snapshot",
+		"  stale +N -N ~N       new / gone / changed listeners; press r to replace snapshot",
+		"  --auto-refresh       replace stale snapshots only when selection/filter/overlays are safe",
 		"",
 		"Selection",
 		"  space or x           toggle focused service",
@@ -566,12 +643,14 @@ func helpLines() []string {
 }
 
 func render(w io.Writer, cfg config.Config, snap model.InventorySnapshot, services []model.ServiceRecord, state viewState) {
+	buckets := buildDisplayBuckets(snap.Services, state)
 	fmt.Fprintln(w, "vibe-running-helper TUI")
-	fmt.Fprintf(w, "root: %s | scanned: %s | services: %d/%d | selected: %d",
+	fmt.Fprintf(w, "root: %s | scanned: %s | services: %d/%d | excluded: %d | selected: %d",
 		strings.Join(cfg.Roots, ", "),
 		snap.ScannedAt.Format("15:04:05"),
 		len(services),
 		len(snap.Services),
+		len(buckets.Excluded),
 		len(state.selected),
 	)
 	if state.filter != "" {
@@ -582,7 +661,7 @@ func render(w io.Writer, cfg config.Config, snap model.InventorySnapshot, servic
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "j/k move | x toggle | v select visible | u unselect visible | d detail | p plan | s stop | f force")
-	fmt.Fprintln(w, "P plan project | S stop project | a plan all-dev | A stop all-dev | r refresh | /text filter | C clear filter | c clear selected | ? help | q quit")
+	fmt.Fprintln(w, "P plan project | S stop project | a plan all-dev | A stop all-dev | r refresh | /text filter | b review protected | C clear filter | c clear selected | ? help | q quit")
 	if state.message != "" {
 		fmt.Fprintf(w, "status: %s\n", state.message)
 	}
@@ -945,15 +1024,31 @@ func filterServices(services []model.ServiceRecord, filter string) []model.Servi
 	filter = strings.ToLower(filter)
 	var out []model.ServiceRecord
 	for _, svc := range services {
-		text := strings.ToLower(svc.Identity + " " + string(svc.Classification))
-		if svc.Project != nil {
-			text += " " + strings.ToLower(svc.Project.Name+" "+svc.Project.Root)
-		}
-		if strings.Contains(text, filter) {
+		if strings.Contains(serviceSearchText(svc), filter) {
 			out = append(out, svc)
 		}
 	}
 	return out
+}
+
+func serviceSearchText(svc model.ServiceRecord) string {
+	parts := []string{
+		svc.Identity,
+		string(svc.Classification),
+		svc.Runtime,
+		svc.Framework,
+		svc.Process.User,
+		svc.Process.Command,
+		svc.Process.CWD,
+		fmt.Sprint(svc.PrimaryPort),
+	}
+	for _, port := range svc.Ports {
+		parts = append(parts, port.Raw, port.Bind, fmt.Sprint(port.Port))
+	}
+	if svc.Project != nil {
+		parts = append(parts, svc.Project.Name, svc.Project.Root, svc.Project.RelativeCWD)
+	}
+	return strings.ToLower(strings.Join(parts, " "))
 }
 
 func shortClass(class model.Classification) string {

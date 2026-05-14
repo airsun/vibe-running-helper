@@ -52,6 +52,7 @@ bash scripts/smoke-stop-disposable.sh
 
 ```bash
 .cache/vibe-running-helper tui --root /path/to/workspace
+.cache/vibe-running-helper tui --root /path/to/workspace --auto-refresh
 .cache/vibe-running-helper list --root /path/to/workspace
 ```
 
@@ -64,7 +65,9 @@ bash scripts/smoke-stop-disposable.sh
 | `j/k`, arrow keys | 移动焦点 |
 | `page up/down` | 快速移动 |
 | `g/G` | 跳到首/尾 |
+| `r` | 刷新 services snapshot |
 | `/` | live filter |
+| `b` | 查看/隐藏默认折叠的 protected listeners |
 | `C` | 清空 filter |
 | `space` or `x` | 选择/取消当前服务 |
 | `v` | 选择当前可见的 stop-eligible 服务 |
@@ -83,25 +86,36 @@ bash scripts/smoke-stop-disposable.sh
 
 ## TUI 里该看什么
 
-宽屏 TUI 会按“操作台”分层：顶部是 root、snapshot 和全局指标，中间是服务列表与当前 focus 的 inspect/evidence，底部是最近扫描事实和键位提示，最底部状态行显示当前 focus、selection 和当前 mode。full-screen 视图由组件化 renderer 绘制，包含 panel border、risk 状态样式、选中行高亮和 cell-aware 截断。
+宽屏 TUI 现在按“服务优先”的本机开发服务台组织：顶部是 root、snapshot 和终端上下文，下面是带线框的全局指标，中间大区域优先给 `SERVICES`，右侧 `INSPECT` 只做当前 focus 或 selection 的证据辅助。`SERVICES` 下方的 action strip 会直接说明当前操作目标是 focus 还是 selection，并给出最相关的下一步动作。
+
+顶部 header 会显示当前 snapshot 的扫描时间和 age，例如 `scan 10:42:18 · 12s old · fresh`。TUI 会用轻量 listening TCP probe 判断当前 snapshot 是否可能过期；如果检测到变化，会显示类似 `stale +2 -1 ~1` 的提示，其中 `+` 是新增 listener，`-` 是消失 listener，`~` 是端口 owner 变化。按 `r` 会执行完整 inventory refresh 并替换当前 snapshot，完成后会显示 refresh summary。
+
+`--auto-refresh` 是显式模式：只有在 list mode、没有 selection、没有 filter、没有 detail/plan/confirm overlay、当前 focus 未受影响、且没有 probe/refresh in-flight 时，TUI 才会自动替换 stale snapshot。否则它只保留 stale hint，并显示类似 `auto paused by selection` 的原因。
+
+默认 `SERVICES` 只放可判断、可操作或明显开发相关的服务。明显无关的 system/root/app/self/protected listeners 会被折叠到 `排除` 指标里，避免红色 blocked 项占据主列表高度。它们没有丢失：按 `b` 可以进入 protected review 视图，或用明确 filter 命中它们。被展开的 protected listener 仍然不会变成 stop-eligible。
 
 列表标题会显示当前可见范围，例如 `SERVICES 6-15/20`，表示当前屏幕看到第 6 到第 15 个服务，总数 20。列表最右侧有一列轻量滚动参考：`#` 表示当前窗口在整体列表中的位置，`|` 表示还有更多内容可滚动。
 
+`SERVICES` 表格使用固定列模型：即使终端很宽，`SERVICE` 列也不会无限拉伸，`PORTS`、`PROJECT`、`RUN`、`PID/PG` 会保持在同一行的近距离扫描范围内。`SERVICE` 列会优先显示更短的服务/启动意图标签，端口、项目和运行时放在各自专门列里，避免一行里重复展示同一信息。
+
 列表里重点看这些列：
 
-- `risk`: TUI 表现层风险摘要，可能是 `safe`、`review`、`blocked`、`unknown`
-- `state`: core classification，例如 `dev`、`dev-warn`、`protect`、`self`
-- `score`: 证据置信度
-- `port`: 主要端口，`+` 表示该服务有多个监听端口
-- `project`: 推断出的项目
+- `信号`: TUI 表现层风险摘要，可能是 `SAFE`、`REVIEW`、`BLOCKED`、`UNKNOWN`
+- `SERVICE`: 精简后的服务/启动意图标签
+- `PORTS`: 主要端口，`+` 表示该服务有多个监听端口
+- `PROJECT`: 推断出的项目
+- `RUN`: 推断出的运行时，例如 `node`、`go`、`java`
+- `PID/PG`: 进程 PID 和 process group，完整证据仍在 `INSPECT` / detail 中
 
-右侧 pane 会显示当前 focus 或 selection 摘要：
+右侧 `INSPECT` 会显示当前 focus 或 selection 摘要：
 
 - items / eligible / ports
 - risk: safe / review / blocked / unknown 数量
 - projects
 - warnings
 - 当前焦点服务的 PID、PGID、cwd、command、evidence
+
+底部状态行只表达当前 mode 和最近状态，不再混入长篇快捷键说明；完整键位仍然在 `?` help 中。
 
 `risk` 只是帮助判断的 UI 摘要，不替代 stop planner。真正执行前仍然会生成 stop plan。
 
@@ -127,10 +141,14 @@ bash scripts/smoke-stop-disposable.sh
 1. `j/k` 移动焦点。
 2. `/node` 或 `/vite` 过滤。
 3. `d` 查看 detail/evidence，然后 `enter` 返回。
-4. `x` 选择当前服务，观察顶部和右侧 selection summary。
-5. `p` 预览 stop plan，然后 `enter` 返回。
-6. `u` 或 `c` 清空选择。
-7. `q` 退出，确认终端恢复正常。
+4. 观察 header 中的 `N s old · fresh/stale` snapshot freshness。
+5. 观察 action strip 中的 `TARGET focus: ...`。
+6. `x` 选择当前服务，确认 action strip 变成 `TARGET selection: ...`，右侧出现 selection summary。
+7. `b` 查看默认折叠的 protected listeners，再按 `b` 隐藏。
+8. `r` 刷新 snapshot，观察底部 refresh summary。
+9. `p` 预览 stop plan，然后 `enter` 返回。
+10. `u` 或 `c` 清空选择。
+11. `q` 退出，确认终端恢复正常。
 
 ## Verification Tiers
 

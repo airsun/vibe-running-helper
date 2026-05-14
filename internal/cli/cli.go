@@ -169,10 +169,11 @@ func runStop(args []string) int {
 func runTUI(args []string) int {
 	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
 	root := fs.String("root", config.DefaultWorkspaceRoot, "workspace root")
+	autoRefresh := fs.Bool("auto-refresh", false, "replace stale TUI snapshots when it is safe")
 	if parseInterspersed(fs, args) != nil {
 		return 2
 	}
-	if err := tui.Run(config.Config{Roots: []string{*root}}); err != nil {
+	if err := tui.Run(config.Config{Roots: []string{*root}, TUIAutoRefresh: *autoRefresh}); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}

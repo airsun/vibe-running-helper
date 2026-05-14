@@ -3,7 +3,8 @@ package config
 const DefaultWorkspaceRoot = "/Users/gunegg/Works"
 
 type Config struct {
-	Roots []string
+	Roots          []string
+	TUIAutoRefresh bool
 }
 
 func Default() Config {
