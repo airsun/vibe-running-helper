@@ -68,25 +68,37 @@ type serviceRowVM struct {
 }
 
 type inspectVM struct {
-	Scope      string
-	Identity   string
-	Risk       riskLevel
-	State      string
-	Score      int
-	Project    string
-	Process    string
-	Ports      string
-	Evidence   []evidenceLineVM
-	Warnings   []string
-	Recovery   string
-	Summary    selectionSummary
-	HasFocused bool
+	Scope             string
+	Identity          string
+	Explanation       string
+	Risk              riskLevel
+	State             string
+	Score             int
+	Project           string
+	Process           string
+	Ports             string
+	Supports          []cueVM
+	Cautions          []cueVM
+	Impact            []cueVM
+	Recovery          []cueVM
+	Actions           []actionCueVM
+	SelectionCautions []cueVM
+	RawCount          int
+	Summary           selectionSummary
+	HasFocused        bool
 }
 
-type evidenceLineVM struct {
-	Kind  string
-	Key   string
-	Value string
+type cueVM struct {
+	Severity string
+	Label    string
+	Detail   string
+}
+
+type actionCueVM struct {
+	ID       string
+	Label    string
+	Detail   string
+	Severity string
 }
 
 type eventVM struct {
@@ -226,7 +238,7 @@ func buildServiceRowVM(svc model.ServiceRecord, state viewState, absoluteIndex, 
 		Focused:        absoluteIndex == state.cursor,
 		Selected:       state.selected[svc.ID],
 		Risk:           risk,
-		RiskLabel:      strings.ToUpper(string(risk)),
+		RiskLabel:      riskDisplayLabel(risk),
 		State:          shortClass(svc.Classification),
 		Score:          svc.Confidence,
 		Port:           port,
@@ -280,33 +292,89 @@ func splitIdentityParts(identity string) []string {
 func buildInspectVM(snap model.InventorySnapshot, services []model.ServiceRecord, state viewState) inspectVM {
 	summary := summarizeSelection(snap, services, state)
 	vm := inspectVM{
-		Scope:   strings.ToUpper(summary.Scope),
-		Summary: summary,
+		Scope:             strings.ToUpper(summary.Scope),
+		Summary:           summary,
+		SelectionCautions: buildSelectionCautionVMs(snap, state),
 	}
 	svc, ok := focusedService(services, state.cursor)
 	if !ok {
 		return vm
 	}
+	explanation := serviceExplanation(svc)
 	vm.HasFocused = true
 	vm.Identity = svc.Identity
+	vm.Explanation = explanation.Summary
 	vm.Risk = serviceRisk(svc)
 	vm.State = string(svc.Classification)
 	vm.Score = svc.Confidence
 	vm.Project = serviceProjectText(svc)
 	vm.Process = serviceProcessText(svc)
 	vm.Ports = portsText(svc.Ports)
-	for _, ev := range svc.Evidence {
-		vm.Evidence = append(vm.Evidence, evidenceLineVM{
-			Kind:  evidenceLabel(ev.Kind),
-			Key:   ev.Key,
-			Value: ev.Value,
+	vm.Supports = cueVMs(explanation.Supports)
+	vm.Cautions = cueVMs(explanation.Cautions)
+	vm.Impact = cueVMs(explanation.Impact)
+	vm.Recovery = cueVMs(explanation.Recovery)
+	vm.Actions = actionCueVMs(explanation.Actions)
+	vm.RawCount = explanation.RawCount
+	return vm
+}
+
+func serviceExplanation(svc model.ServiceRecord) model.ServiceExplanation {
+	if svc.Explanation != nil {
+		return *svc.Explanation
+	}
+	return model.BuildServiceExplanation(svc)
+}
+
+func cueVMs(cues []model.EvidenceCue) []cueVM {
+	out := make([]cueVM, 0, len(cues))
+	for _, cue := range cues {
+		out = append(out, cueVM{
+			Severity: string(cue.Severity),
+			Label:    cue.Label,
+			Detail:   cue.Detail,
 		})
 	}
-	vm.Warnings = append(vm.Warnings, svc.Warnings...)
-	if svc.Recovery != nil && svc.Recovery.Available {
-		vm.Recovery = "cd " + svc.Recovery.CWD + " && " + svc.Recovery.Command
+	return out
+}
+
+func actionCueVMs(actions []model.ActionCue) []actionCueVM {
+	out := make([]actionCueVM, 0, len(actions))
+	for _, action := range actions {
+		out = append(out, actionCueVM{
+			ID:       action.ID,
+			Label:    action.Label,
+			Detail:   action.Detail,
+			Severity: string(action.Severity),
+		})
 	}
-	return vm
+	return out
+}
+
+func buildSelectionCautionVMs(snap model.InventorySnapshot, state viewState) []cueVM {
+	if len(state.selected) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []cueVM
+	for _, svc := range snap.Services {
+		if !state.selected[svc.ID] {
+			continue
+		}
+		explanation := serviceExplanation(svc)
+		for _, caution := range explanation.Cautions {
+			key := caution.Label + "\x00" + caution.Detail
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, cueVM{Severity: string(caution.Severity), Label: caution.Label, Detail: caution.Detail})
+			if len(out) >= 3 {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 func buildEventVMs(app fullscreenApp, services []model.ServiceRecord, excluded int) []eventVM {

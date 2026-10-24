@@ -148,12 +148,12 @@ func TestStyledFullScreenShowsDashboardRegions(t *testing.T) {
 
 	rendered := renderStyledFullScreen(app, snap.Services, terminalDimensions{width: 128, height: 28})
 	out := stripANSI(rendered)
-	for _, want := range []string{"devsvc 本机开发服务台", "root /work", "服务", "排除", "SERVICES", "INSPECT", "SELECTION", "TARGET selection: 1 service(s)", "r  刷新", "hidden protected", "risk: safe=0 review=1", "☑", "REVIEW", "api / go run / 8080"} {
+	for _, want := range []string{"devsvc 本机开发服务台", "root /work", "服务", "排除", "SERVICES", "FOCUS", "SELECTION", "TARGET selection: 1 service(s)", "r  刷新", "hidden protected", "判断: 可停止=0 需确认=1", "☑", "需确认", "api / go run / 8080"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("full-screen output missing %q:\n%s", want, out)
 		}
 	}
-	for _, notWant := range []string{"devsvc --root", "当前策略", "焦点路径", "EVENTS", "KEYS"} {
+	for _, notWant := range []string{"devsvc --root", "当前策略", "焦点路径", "mode: explain", "EVENTS", "KEYS"} {
 		if strings.Contains(out, notWant) {
 			t.Fatalf("full-screen output should not contain %q:\n%s", notWant, out)
 		}
@@ -175,15 +175,94 @@ func TestStyledFullScreenNarrowUsesCompactColumns(t *testing.T) {
 
 	rendered := renderStyledFullScreen(app, snap.Services, terminalDimensions{width: 80, height: 22})
 	out := stripANSI(rendered)
-	for _, want := range []string{"选 信号", "REVIEW", "go run"} {
+	for _, want := range []string{"选 判断", "需确认", "go run"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("narrow output missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "INSPECT") {
-		t.Fatalf("narrow output should stay compact without inspect region:\n%s", out)
+	if strings.Contains(out, "FOCUS") {
+		t.Fatalf("narrow output should stay compact without focus region:\n%s", out)
 	}
 	assertCellWidthAtMost(t, rendered, 80)
+}
+
+func TestInspectRendersOperatorCuesInsteadOfRawEvidenceDump(t *testing.T) {
+	services := []model.ServiceRecord{{
+		ID:             "svc-explain",
+		Index:          1,
+		Identity:       "ops-console / node / 4173",
+		Classification: model.ClassificationDevelopment,
+		Confidence:     90,
+		StopEligible:   true,
+		PrimaryPort:    4173,
+		Runtime:        "node",
+		Ports:          []model.Port{{Bind: "127.0.0.1", Port: 4173}},
+		Project:        &model.ProjectRef{Name: "ops-console", Root: "/work/ops-console"},
+		Process:        model.ProcessInfo{PID: 44, Command: "node"},
+		Recovery:       &model.RecoveryHint{Available: false, Reason: "launch intent unavailable"},
+		Evidence: []model.EvidenceItem{
+			{Kind: model.EvidenceFact, Key: "pid", Value: "44"},
+			{Kind: model.EvidenceFact, Key: "ports", Value: "127.0.0.1:4173"},
+			{Kind: model.EvidenceFact, Key: "cwd", Value: "/work/ops-console"},
+			{Kind: model.EvidenceInference, Key: "runtime", Value: "node"},
+		},
+		Warnings: []string{"process metadata partially unavailable"},
+	}}
+	snap := model.InventorySnapshot{
+		ScannedAt: time.Date(2026, 5, 10, 9, 30, 0, 0, time.UTC),
+		Services:  services,
+	}
+	app := fullscreenApp{
+		cfg:   config.Config{Roots: []string{"/work"}},
+		snap:  snap,
+		state: viewState{selected: map[string]bool{}},
+		mode:  modeList,
+	}
+
+	vm := buildDashboardVM(app, services, terminalDimensions{width: 180, height: 60})
+	out := stripANSI(renderInspectPanel(vm, defaultTheme(), 80, 45))
+	for _, want := range []string{"WHY", "ATTENTION", "IMPACT", "RECOVERY", "ACTION", "Project match", "Process group unavailable", "PID target", "d 查看证据"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("inspect output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "\nEVIDENCE\n") || strings.Contains(out, "fact       pid") {
+		t.Fatalf("inspect should not render raw evidence dump:\n%s", out)
+	}
+}
+
+func TestInspectRendersSelectionAndProtectedCautions(t *testing.T) {
+	protected := model.ServiceRecord{
+		ID:             "svc-protected",
+		Index:          1,
+		Identity:       "ControlCenter / 7000",
+		Classification: model.ClassificationProtected,
+		PrimaryPort:    7000,
+		Ports:          []model.Port{{Bind: "127.0.0.1", Port: 7000}},
+		Process:        model.ProcessInfo{PID: 70, Command: "ControlCenter"},
+		Evidence:       []model.EvidenceItem{{Kind: model.EvidenceWarning, Source: "classifier", Key: "protectedReason", Value: "known protected command"}},
+	}
+	snap := model.InventorySnapshot{
+		ScannedAt: time.Date(2026, 5, 10, 9, 30, 0, 0, time.UTC),
+		Services:  []model.ServiceRecord{protected},
+	}
+	app := fullscreenApp{
+		cfg:  config.Config{Roots: []string{"/work"}},
+		snap: snap,
+		state: viewState{
+			showExcluded: true,
+			selected:     map[string]bool{"svc-protected": true},
+		},
+		mode: modeList,
+	}
+
+	vm := buildDashboardVM(app, snap.Services, terminalDimensions{width: 180, height: 60})
+	out := stripANSI(renderInspectPanel(vm, defaultTheme(), 80, 45))
+	for _, want := range []string{"ATTENTION selection", "Protected listener", "known protected command", "仅查看，不默认停止"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("protected inspect output missing %q:\n%s", want, out)
+		}
+	}
 }
 
 func TestWideLayoutPrioritizesServicesOverInspect(t *testing.T) {
@@ -269,8 +348,12 @@ func TestServiceTableRowKeepsSupportingColumnsNearService(t *testing.T) {
 		t.Fatalf("row missing supporting columns:\n%s", line)
 	}
 	serviceEnd := strings.Index(line, "4173")
-	if serviceEnd < 0 || serviceEnd > 59 {
-		t.Fatalf("ports are too far from service label at index %d:\n%s", serviceEnd, line)
+	if serviceEnd < 0 {
+		t.Fatalf("ports are missing from service row:\n%s", line)
+	}
+	serviceEndWidth := lipgloss.Width(line[:serviceEnd])
+	if serviceEndWidth > 59 {
+		t.Fatalf("ports are too far from service label at cell %d:\n%s", serviceEndWidth, line)
 	}
 }
 
@@ -294,7 +377,7 @@ func TestStyledFullScreenShowsVisibleRangeAndScrollReference(t *testing.T) {
 	}
 	var foundServiceLine bool
 	for _, line := range strings.Split(out, "\n") {
-		if !strings.Contains(line, "service-08") || !strings.Contains(line, "SAFE") {
+		if !strings.Contains(line, "service-08") || !strings.Contains(line, "可停止") {
 			continue
 		}
 		foundServiceLine = true
@@ -446,7 +529,7 @@ func TestStyledRendererLayoutsAndMixedWidthText(t *testing.T) {
 	}
 
 	wide := renderStyledFullScreen(app, services, terminalDimensions{width: 120, height: 38})
-	for _, want := range []string{"devsvc 本机开发服务台", "INSPECT", "TARGET selection", "项目服务"} {
+	for _, want := range []string{"devsvc 本机开发服务台", "FOCUS", "TARGET selection", "项目服务"} {
 		if !strings.Contains(stripANSI(wide), want) {
 			t.Fatalf("wide styled output missing %q:\n%s", want, stripANSI(wide))
 		}
@@ -460,7 +543,7 @@ func TestStyledRendererLayoutsAndMixedWidthText(t *testing.T) {
 
 	narrow := renderStyledFullScreen(app, services, terminalDimensions{width: 80, height: 20})
 	out := stripANSI(narrow)
-	if !strings.Contains(out, "SERVICES") || strings.Contains(out, "INSPECT") {
+	if !strings.Contains(out, "SERVICES") || strings.Contains(out, "FOCUS") {
 		t.Fatalf("expected compact narrow service layout:\n%s", out)
 	}
 	assertCellWidthAtMost(t, narrow, 80)

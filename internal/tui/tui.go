@@ -675,7 +675,7 @@ func renderServices(w io.Writer, services []model.ServiceRecord, state viewState
 		return
 	}
 	fmt.Fprintf(w, "%s %-4s %-3s %-4s %-8s %-5s %-9s %-18s %-46s %s\n",
-		"", "#", "sel", "risk", "state", "score", "port", "project", "service", "age")
+		"", "#", "sel", "判断", "state", "score", "port", "project", "service", "age")
 	fmt.Fprintf(w, "%s\n", strings.Repeat("-", 116))
 	for i, svc := range services {
 		cursor := " "
@@ -1089,13 +1089,39 @@ func serviceRisk(svc model.ServiceRecord) riskLevel {
 func shortRisk(risk riskLevel) string {
 	switch risk {
 	case riskSafe:
-		return "ok"
+		return "可停"
 	case riskReview:
-		return "rev"
+		return "确认"
 	case riskBlocked:
-		return "blk"
+		return "保护"
 	default:
-		return "unk"
+		return "未知"
+	}
+}
+
+func riskDisplayLabel(risk riskLevel) string {
+	switch risk {
+	case riskSafe:
+		return "可停止"
+	case riskReview:
+		return "需确认"
+	case riskBlocked:
+		return "受保护"
+	default:
+		return "未知"
+	}
+}
+
+func riskDecisionText(risk riskLevel) string {
+	switch risk {
+	case riskSafe:
+		return "可进入默认停止流程"
+	case riskReview:
+		return "先预览再决定"
+	case riskBlocked:
+		return "不进入默认停止流程"
+	default:
+		return "证据不足"
 	}
 }
 

@@ -183,6 +183,7 @@ func targetForService(svc model.ServiceRecord, signal string, selector model.Sto
 		target.TargetKind = "pid"
 		target.PID = svc.Process.PID
 	}
+	target.Explanation = model.NewStopTargetExplanation(target)
 	return target, nil
 }
 

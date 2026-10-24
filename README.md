@@ -4,6 +4,8 @@
 
 当前重点是 TUI。CLI 用于脚本、调试和 JSON 输出；Web 是后续项目/spec/session 控制台的起点。
 
+剩余工作、验证边界和清理本地目录后的恢复步骤见 [TODO.md](TODO.md)。
+
 ```text
 shared core
   inventory / evidence / stop plan / project index
@@ -86,7 +88,7 @@ bash scripts/smoke-stop-disposable.sh
 
 ## TUI 里该看什么
 
-宽屏 TUI 现在按“服务优先”的本机开发服务台组织：顶部是 root、snapshot 和终端上下文，下面是带线框的全局指标，中间大区域优先给 `SERVICES`，右侧 `INSPECT` 只做当前 focus 或 selection 的证据辅助。`SERVICES` 下方的 action strip 会直接说明当前操作目标是 focus 还是 selection，并给出最相关的下一步动作。
+宽屏 TUI 现在按“服务优先”的本机开发服务台组织：顶部是 root、snapshot 和终端上下文，下面是带线框的全局指标，中间大区域优先给 `SERVICES`，右侧 `FOCUS` 只做当前 focus 或 selection 的证据辅助。`SERVICES` 下方的 action strip 会直接说明当前操作目标是 focus 还是 selection，并给出最相关的下一步动作。
 
 顶部 header 会显示当前 snapshot 的扫描时间和 age，例如 `scan 10:42:18 · 12s old · fresh`。TUI 会用轻量 listening TCP probe 判断当前 snapshot 是否可能过期；如果检测到变化，会显示类似 `stale +2 -1 ~1` 的提示，其中 `+` 是新增 listener，`-` 是消失 listener，`~` 是端口 owner 变化。按 `r` 会执行完整 inventory refresh 并替换当前 snapshot，完成后会显示 refresh summary。
 
@@ -100,24 +102,35 @@ bash scripts/smoke-stop-disposable.sh
 
 列表里重点看这些列：
 
-- `信号`: TUI 表现层风险摘要，可能是 `SAFE`、`REVIEW`、`BLOCKED`、`UNKNOWN`
+- `判断`: TUI 表现层的操作判断，可能是 `可停止`、`需确认`、`受保护`、`未知`
 - `SERVICE`: 精简后的服务/启动意图标签
 - `PORTS`: 主要端口，`+` 表示该服务有多个监听端口
 - `PROJECT`: 推断出的项目
 - `RUN`: 推断出的运行时，例如 `node`、`go`、`java`
-- `PID/PG`: 进程 PID 和 process group，完整证据仍在 `INSPECT` / detail 中
+- `PID/PG`: 进程 PID 和 process group，完整证据仍在 `FOCUS` / detail 中
 
-右侧 `INSPECT` 会显示当前 focus 或 selection 摘要：
+`判断` 不是进程自身状态，而是工具对“是否进入默认开发服务管理流”的判断：
+
+- `可停止`: 证据足够像本地研发服务，可进入默认 preview/stop 流
+- `需确认`: 有开发服务信号，但证据或停止边界不完整，应先看 stop plan / evidence
+- `受保护`: 默认不进入普通停止流，通常是 system/root/app/self/protected 或明显不属于 workspace 的 listener
+- `未知`: 证据不足，工具不能给出明确判断
+
+右侧 `FOCUS` 默认不是 raw evidence dump，而是把 evidence 翻译成快速可用的 operator cues。它帮助你快速判断“这大概是什么、为什么出现在服务列表里、停止前要注意什么、下一步该做什么”。完整 raw evidence 仍然可以通过 `d` / detail / JSON 查看。
 
 - items / eligible / ports
-- risk: safe / review / blocked / unknown 数量
-- projects
-- warnings
-- 当前焦点服务的 PID、PGID、cwd、command、evidence
+- 判断: 可停止 / 需确认 / 受保护 / 未知 数量
+- `WHY`: 支撑这个服务判断的高信号理由，例如 project match、listening port、runtime/framework
+- `ATTENTION`: 停止前值得注意的点，例如 process group 不可用、generic command、recovery unavailable、protected reason
+- `IMPACT`: stop plan 预计影响的 PID/PGID、端口、project scope
+- `RECOVERY`: 可恢复命令，或为什么无法推断恢复方式
+- `ACTION`: 推荐下一步，例如预览停止计划或打开 evidence
+
+CLI `detail` 也会先显示 Explanation，再显示完整 Evidence；结构化 JSON 会同时保留 raw evidence 和 explanation。
 
 底部状态行只表达当前 mode 和最近状态，不再混入长篇快捷键说明；完整键位仍然在 `?` help 中。
 
-`risk` 只是帮助判断的 UI 摘要，不替代 stop planner。真正执行前仍然会生成 stop plan。
+`判断` 只是帮助判断的 UI 摘要，不替代 stop planner。真正执行前仍然会生成 stop plan。
 
 ## Recommended Manual Test
 

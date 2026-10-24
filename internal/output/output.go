@@ -52,6 +52,7 @@ func ServiceDetail(w io.Writer, svc model.ServiceRecord) {
 	if svc.Recovery != nil && svc.Recovery.Available {
 		fmt.Fprintf(w, "Recover: cd %s && %s\n", svc.Recovery.CWD, svc.Recovery.Command)
 	}
+	renderServiceExplanation(w, explanationForService(svc), "")
 	if len(svc.Processes) > 0 {
 		fmt.Fprintln(w, "\nProcess group:")
 		for _, p := range svc.Processes {
@@ -80,6 +81,7 @@ func StopPlan(w io.Writer, plan model.StopPlan) {
 			fmt.Fprintf(w, "  pid:     %d\n", target.PID)
 		}
 		fmt.Fprintf(w, "  ports:   %s\n", ports(target.PortsExpected))
+		renderStopTargetExplanation(w, explanationForTarget(target), "  ")
 		if target.Recovery != nil && target.Recovery.Available {
 			fmt.Fprintf(w, "  recover: cd %s && %s\n", target.Recovery.CWD, target.Recovery.Command)
 		} else {
@@ -92,6 +94,72 @@ func StopPlan(w io.Writer, plan model.StopPlan) {
 	for _, skip := range plan.Skipped {
 		fmt.Fprintf(w, "\nSkipped: %s (%s)\n", skip.Identity, skip.Reason)
 	}
+}
+
+func renderServiceExplanation(w io.Writer, explanation model.ServiceExplanation, prefix string) {
+	fmt.Fprintf(w, "\n%sExplanation:\n", prefix)
+	if explanation.Summary != "" {
+		fmt.Fprintf(w, "%s  summary: %s\n", prefix, explanation.Summary)
+	}
+	renderCueGroup(w, prefix, "WHY", explanation.Supports)
+	renderCueGroup(w, prefix, "ATTENTION", explanation.Cautions)
+	renderCueGroup(w, prefix, "IMPACT", explanation.Impact)
+	renderCueGroup(w, prefix, "RECOVERY", explanation.Recovery)
+	renderActionGroup(w, prefix, explanation.Actions)
+	if explanation.RawCount > 0 {
+		fmt.Fprintf(w, "%s  raw: %d evidence item(s)\n", prefix, explanation.RawCount)
+	}
+}
+
+func renderStopTargetExplanation(w io.Writer, explanation model.ServiceExplanation, prefix string) {
+	if explanation.Summary != "" {
+		fmt.Fprintf(w, "%s  explain: %s\n", prefix, explanation.Summary)
+	}
+	renderCueGroup(w, prefix, "impact", explanation.Impact)
+	renderCueGroup(w, prefix, "attention", explanation.Cautions)
+	renderCueGroup(w, prefix, "recovery", explanation.Recovery)
+}
+
+func renderCueGroup(w io.Writer, prefix, label string, cues []model.EvidenceCue) {
+	if len(cues) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "%s  %s:\n", prefix, label)
+	for _, cue := range cues {
+		detail := cue.Detail
+		if detail != "" {
+			detail = ": " + detail
+		}
+		fmt.Fprintf(w, "%s    - %s%s\n", prefix, cue.Label, detail)
+	}
+}
+
+func renderActionGroup(w io.Writer, prefix string, actions []model.ActionCue) {
+	if len(actions) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "%s  ACTION:\n", prefix)
+	for _, action := range actions {
+		detail := action.Detail
+		if detail != "" {
+			detail = ": " + detail
+		}
+		fmt.Fprintf(w, "%s    - %s%s\n", prefix, action.Label, detail)
+	}
+}
+
+func explanationForService(svc model.ServiceRecord) model.ServiceExplanation {
+	if svc.Explanation != nil {
+		return *svc.Explanation
+	}
+	return model.BuildServiceExplanation(svc)
+}
+
+func explanationForTarget(target model.StopTarget) model.ServiceExplanation {
+	if target.Explanation != nil {
+		return *target.Explanation
+	}
+	return model.BuildStopTargetExplanation(target)
 }
 
 func ports(ports []model.Port) string {

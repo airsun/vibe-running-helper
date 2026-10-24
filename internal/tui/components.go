@@ -225,7 +225,7 @@ func renderServiceHeader(layout serviceTableColumns) string {
 		return serviceTableLine(layout,
 			"",
 			"选",
-			"信号",
+			"判断",
 			"SERVICE",
 			"PORTS",
 			"PROJECT",
@@ -237,7 +237,7 @@ func renderServiceHeader(layout serviceTableColumns) string {
 	return serviceTableLine(layout,
 		"",
 		"选",
-		"信号",
+		"判断",
 		"SERVICE",
 		"PORTS",
 		"PROJECT",
@@ -329,39 +329,108 @@ func renderActionStrip(vm dashboardVM, theme tuiTheme, width, height int) string
 
 func renderInspectPanel(vm dashboardVM, theme tuiTheme, width, height int) string {
 	inspect := vm.Inspect
-	title := theme.Header.Render("INSPECT") + " " + theme.Muted.Render("焦点服务") + theme.Muted.Render("  mode: evidence")
+	title := theme.Header.Render("FOCUS") + " " + theme.Muted.Render("当前服务")
 	var lines []string
 	lines = append(lines,
 		theme.Strong.Render(inspect.Scope),
 		fmt.Sprintf("items: %d  eligible: %d  ports: %d", inspect.Summary.Total, inspect.Summary.Eligible, inspect.Summary.Ports),
-		fmt.Sprintf("risk: safe=%d review=%d blocked=%d unknown=%d", inspect.Summary.Safe, inspect.Summary.Review, inspect.Summary.Blocked, inspect.Summary.Unknown),
+		fmt.Sprintf("判断: 可停止=%d 需确认=%d 受保护=%d 未知=%d", inspect.Summary.Safe, inspect.Summary.Review, inspect.Summary.Blocked, inspect.Summary.Unknown),
 		"",
 	)
+	if len(inspect.SelectionCautions) > 0 {
+		lines = append(lines, theme.Warning.Render("ATTENTION selection"))
+		for _, caution := range inspect.SelectionCautions {
+			lines = append(lines, renderCueLine(caution, theme, width))
+		}
+		lines = append(lines, "")
+	}
 	if !inspect.HasFocused {
 		lines = append(lines, "No focused service.")
 		return renderPanel(theme, title, strings.Join(lines, "\n"), width, height)
 	}
 	lines = append(lines,
 		theme.Strong.Render(cellFit(inspect.Identity, width-4)),
-		fmt.Sprintf("risk: %s  state: %s (%d)", theme.risk(inspect.Risk).Render(strings.ToUpper(string(inspect.Risk))), inspect.State, inspect.Score),
+		fmt.Sprintf("判断: %s  %s  %s (%d)", theme.risk(inspect.Risk).Render(riskDisplayLabel(inspect.Risk)), riskDecisionText(inspect.Risk), inspect.Explanation, inspect.Score),
 		"project: "+cellFit(inspect.Project, width-13),
 		"process: "+cellFit(inspect.Process, width-13),
 		"ports: "+cellFit(inspect.Ports, width-10),
-		theme.Muted.Render("tabs: 1 evidence  |  2 stop plan  |  3 recovery"),
+		theme.Muted.Render(fmt.Sprintf("raw: d detail evidence (%d items)", inspect.RawCount)),
 		"",
-		theme.Header.Render("EVIDENCE"),
 	)
-	for _, ev := range inspect.Evidence {
-		lines = append(lines, fmt.Sprintf("%-10s %s=%s", ev.Kind, ev.Key, ev.Value))
-	}
-	if len(inspect.Warnings) > 0 {
-		lines = append(lines, "", theme.Warning.Render("WARNINGS"))
-		lines = append(lines, inspect.Warnings...)
-	}
-	if inspect.Recovery != "" {
-		lines = append(lines, "", theme.Header.Render("RECOVERY"), inspect.Recovery)
-	}
+	lines = appendCueSection(lines, theme, width, "WHY", inspect.Supports)
+	lines = appendCueSection(lines, theme, width, "ATTENTION", inspect.Cautions)
+	lines = appendCueSection(lines, theme, width, "IMPACT", inspect.Impact)
+	lines = appendCueSection(lines, theme, width, "RECOVERY", inspect.Recovery)
+	lines = appendActionSection(lines, theme, width, inspect.Actions)
 	return renderPanel(theme, title, cellClampLines(strings.Join(lines, "\n"), width-4, height-3), width, height)
+}
+
+func appendCueSection(lines []string, theme tuiTheme, width int, title string, cues []cueVM) []string {
+	if len(cues) == 0 {
+		return lines
+	}
+	if len(lines) > 0 && lines[len(lines)-1] != "" {
+		lines = append(lines, "")
+	}
+	header := theme.Header.Render(title)
+	if title == "ATTENTION" {
+		header = theme.Warning.Render(title)
+	}
+	lines = append(lines, header)
+	for _, cue := range cues {
+		lines = append(lines, renderCueLine(cue, theme, width))
+	}
+	return lines
+}
+
+func appendActionSection(lines []string, theme tuiTheme, width int, actions []actionCueVM) []string {
+	if len(actions) == 0 {
+		return lines
+	}
+	if len(lines) > 0 && lines[len(lines)-1] != "" {
+		lines = append(lines, "")
+	}
+	lines = append(lines, theme.Header.Render("ACTION"))
+	for _, action := range actions {
+		lines = append(lines, cellFit("> "+actionDisplay(action), width-4))
+	}
+	return lines
+}
+
+func renderCueLine(cue cueVM, theme tuiTheme, width int) string {
+	prefix := "+"
+	if cue.Severity == string(model.CueSeverityReview) {
+		prefix = "!"
+	}
+	if cue.Severity == string(model.CueSeverityBlocked) {
+		prefix = "x"
+	}
+	text := prefix + " " + cue.Label
+	if cue.Detail != "" {
+		text += ": " + cue.Detail
+	}
+	if cue.Severity == string(model.CueSeverityReview) || cue.Severity == string(model.CueSeverityBlocked) {
+		return theme.Warning.Render(cellFit(text, width-4))
+	}
+	return cellFit(text, width-4)
+}
+
+func actionDisplay(action actionCueVM) string {
+	switch action.ID {
+	case "preview-stop":
+		return "p 预览停止计划"
+	case "open-detail":
+		return "d 查看证据"
+	case "stop":
+		return "s 预览后停止"
+	case "review-only":
+		return "仅查看，不默认停止"
+	default:
+		if action.Label != "" {
+			return action.Label
+		}
+		return action.ID
+	}
 }
 
 func renderEventsPanel(vm dashboardVM, theme tuiTheme, width, height int) string {

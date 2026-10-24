@@ -73,6 +73,7 @@ func Snapshot(cfg config.Config) (model.InventorySnapshot, error) {
 			svc.Evidence = append(svc.Evidence, ev(model.EvidenceWarning, "ps", "processMetadata", psErr.Error(), 80, "process enrichment was partially unavailable"))
 			svc.Warnings = append(svc.Warnings, "process metadata partially unavailable")
 		}
+		svc = attachServiceExplanation(svc)
 		services = append(services, svc)
 	}
 	sort.Slice(services, func(i, j int) bool {
@@ -171,6 +172,26 @@ func buildService(listener scanner.Listener, proc model.ProcessInfo, group []mod
 	if class == model.ClassificationSelf {
 		warnings = append(warnings, "runtime-helper own process group")
 	}
+	if reason := protectionReason(proc, class, selfPGID); reason != "" {
+		key := "protectedReason"
+		if class == model.ClassificationSelf {
+			key = "selfProtection"
+		}
+		evidence = append(evidence, ev(model.EvidenceWarning, "classifier", key, reason, 90, reason))
+	}
+	if proc.PGID == 0 {
+		evidence = append(evidence, ev(model.EvidenceHint, "process", "pgid", "unavailable", 60, "process group unavailable"))
+	}
+	if proj == nil {
+		evidence = append(evidence, ev(model.EvidenceHint, "project", "projectRoot", "unavailable", 60, "project association unavailable"))
+	}
+	if recovery != nil && !recovery.Available {
+		reason := recovery.Reason
+		if reason == "" {
+			reason = "safe restart command unavailable"
+		}
+		evidence = append(evidence, ev(model.EvidenceHint, "recovery", "restart", reason, 60, "recovery command unavailable"))
+	}
 	id := serviceID(projRef, proc, listener.Ports)
 	primaryPort := 0
 	if len(listener.Ports) > 0 {
@@ -195,6 +216,11 @@ func buildService(listener scanner.Listener, proc model.ProcessInfo, group []mod
 		Warnings:           warnings,
 		CommandFingerprint: fingerprint(proc.Command),
 	}
+	return attachServiceExplanation(svc)
+}
+
+func attachServiceExplanation(svc model.ServiceRecord) model.ServiceRecord {
+	svc.Explanation = model.NewServiceExplanation(svc)
 	return svc
 }
 
@@ -521,6 +547,32 @@ func knownProtectedCommand(command string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func protectionReason(proc model.ProcessInfo, class model.Classification, selfPGID int) string {
+	if class == model.ClassificationSelf {
+		return "self-protected process group"
+	}
+	if class != model.ClassificationProtected {
+		return ""
+	}
+	cmd := strings.ToLower(proc.Command)
+	switch {
+	case knownProtectedCommand(cmd):
+		return "known protected command"
+	case strings.Contains(cmd, "/system/library/") || strings.Contains(cmd, "/usr/libexec/"):
+		return "system path"
+	case strings.Contains(cmd, "/applications/"):
+		return "application process without project"
+	case proc.User == "root":
+		return "root owner"
+	case strings.HasPrefix(proc.User, "_"):
+		return "system owner"
+	case proc.PGID != 0 && proc.PGID == selfPGID:
+		return "self-protected process group"
+	default:
+		return "protected by classifier"
 	}
 }
 
